@@ -1,0 +1,141 @@
+# Name of the workflow as it appears in the Actions tab dad
+name: Run UiPath TestSet
+
+# Specifies when the workflow should run
+on:
+  # Triggers the workflow on push events to any branch
+  push:
+  # Allows you to run this workflow manually from the Actions tab
+  workflow_dispatch:
+
+# Defines a series of jobs to run
+jobs:
+  # The ID for the job, in this case, 'my-job'
+  Run_UiPath_Tests:
+    # Specifies the type of virtual machine to run the job on
+    runs-on: ubuntu-latest
+    env:
+      UIPATH_CLIENT_ID: ${{ secrets.UIPATH_CLIENT_ID }}
+      UIPATH_CLIENT_SECRET: ${{ secrets.UIPATH_CLIENT_SECRET }}
+      UIPATH_Token_URL: "https://staging.uipath.com/identity_/connect/token"
+      #UIPATH_PROJECT_ID: "5a434247-ff97-0000-7cd1-0b48e6294a04"
+      UIPATH_PROJECT_ID: "5ab5f3e7-8eaa-0000-00a8-0b4986965680"
+      #UIPATH_TESTSET_ID: "c8b74974-29d3-0200-f250-0b48e6bbdcbc"
+      UIPATH_TESTSET_ID: "0f3f4507-fe32-0300-df50-0b4996784f38"
+      UIPATH_BASE_URL: "https://staging.uipath.com/uipathlabstestcloud/Playground/testmanager_/api/v2/"
+    # The steps for the job
+    steps:
+      # Step 1: Prints a message to the console
+      - name: My first step
+        run: echo "Hello World from UiPath_Bratlien! "
+
+      # Step 2: Prints a second message
+      - name: My second step
+        run: echo "This is my simple GitHub Action that calls a Test Manager Test Set for execution waits for all test to execute before ending!"
+
+      # Step 3: Debug
+      - name: Debug secret presence
+        run: |
+          if [ -z "${{ secrets.UIPATH_CLIENT_ID }}" ]; then
+            echo ":x: UIPATH_CLIENT_ID is empty"
+          exit 1
+          fi
+
+          if [ -z "${{ secrets.UIPATH_CLIENT_SECRET }}" ]; then
+            echo ":x: UIPATH_CLIENT_SECRET is empty"
+            exit 1
+          fi
+
+          echo ":white_check_mark: Secrets detected (lengths hidden for security)"
+
+      #step 4: get_token
+      - name: get_token
+        id: get_token
+        env:
+          UIPATH_CLIENT_ID: ${{ secrets.UIPATH_CLIENT_ID }}
+          UIPATH_CLIENT_SECRET: ${{ secrets.UIPATH_CLIENT_SECRET }}
+        run: |
+          echo "Requesting bearer token..."
+          echo "Using $UIPATH_Token_URL"
+
+          # Use --data-urlencode to avoid bash parsing issues with special chars
+          response=$(curl -s -X POST "$UIPATH_Token_URL" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            --data-urlencode "grant_type=client_credentials" \
+            --data-urlencode "client_id=$UIPATH_CLIENT_ID" \
+            --data-urlencode "client_secret=$UIPATH_CLIENT_SECRET" \
+            --data-urlencode "scope=TM.Default TM.TestExecutions TM.TestSets")
+
+          echo "Response: $response"
+          token=$(echo "$response" | jq -r '.access_token')
+
+          if [ -z "$token" ] || [ "$token" = "null" ]; then
+            echo ":x: Failed to get bearer token"
+            exit 1
+          fi
+
+          echo ":white_check_mark: Token retrieved"
+          echo "token=$token" >> $GITHUB_OUTPUT
+
+      # Step 5 Execute Test Set from UiPath Test manager
+      - name: Trigger Test Set Execution
+        id: Trigger_TS_Exec
+        env:
+          UIPATH_TOKEN: ${{ steps.get_token.outputs.token }}
+        run: |
+          TOKEN="${{ steps.get_token.outputs.token }}"
+          echo "Triggering Test Set Execution..."
+          #echo "Using token: ${UIPATH_TOKEN:0:20}..." # shows only first 20 chars (for debug)
+          echo "TOKEN LENGTH: ${#TOKEN}"
+
+          response=$(curl -v -s -X POST \
+            "${UIPATH_BASE_URL}${UIPATH_PROJECT_ID}/testsets/${UIPATH_TESTSET_ID}/startexecute?executionType=automated" \
+            -H "accept: application/json" \
+            -H "Authorization: Bearer $TOKEN")
+
+          echo "Response: $response"
+
+          execution_id=$(echo "$response" | jq -r '.id')
+          if [ -z "$execution_id" ] || [ "$execution_id" = "null" ]; then
+            echo ":x: Failed to start test set execution"
+            exit 1
+          fi
+
+          echo "execution_id=$execution_id" >> $GITHUB_OUTPUT
+          echo "execution_id=$execution_id"
+
+      # Step 6 Wait For Test Execution to complete
+      - name: :stopwatch: Wait for Test Execution to Complete
+        env:
+          TOKEN: ${{ steps.get_token.outputs.token }}
+          EXECUTION_ID: ${{ steps.Trigger_TS_Exec.outputs.execution_id }}
+        run: |
+          echo "Waiting for test execution $EXECUTION_ID to complete..."
+
+          # Max wait = 30 min (60 checks * 30s)
+          for i in {1..60}; do
+            status_response=$(curl -s -X GET \
+             "${UIPATH_BASE_URL}${UIPATH_PROJECT_ID}/testexecutions/$EXECUTION_ID/withstats" \
+              -H "accept: application/json" \
+              -H "Authorization: Bearer $TOKEN")
+
+            echo "$status_response"
+            status=$(echo "$status_response" | jq -r '.status')
+            echo "Status check #$i → $status"
+
+            if [[ "$status" == "Passed" || "$status" == "Failed" || "$status" == "Finished" ]]; then
+              echo ":white_check_mark: Execution finished with status: $status"
+              PassedTC=$(echo "$status_response" | jq -r '.passed')
+              FailedTC=$(echo "$status_response" | jq -r '.failed')
+              echo ":white_check_mark: Execution has $PassedTC Passed Test Cases"
+              echo ":x: Execution has $FailedTC Failed Test Cases"
+              echo "final_status=$status" >> $GITHUB_OUTPUT
+              exit 0
+            fi
+
+            echo ":hourglass_flowing_sand: Still running... waiting 30s before next check"
+            sleep 30
+          done
+
+          echo ":x: Timed out waiting for test execution"
+          exit 1
